@@ -37,6 +37,48 @@ const FORMAT_DIMENSIONS: Record<AspectFormat, { width: number; height: number; l
 
 const DEFAULT_WEBHOOK = "https://hook.eu2.make.com/36p6cc65t5g3lkxncc88ub9g9gxyuov7";
 
+async function uploadBlobDirect(dataUrl: string, index: number, imgurClientId?: string): Promise<string> {
+  const resBlob = await fetch(dataUrl);
+  const blob = await resBlob.blob();
+
+  // 1. Опит с Imgur директно от телефона
+  const clientId = imgurClientId?.trim() || "546c25a59c58ad7";
+  try {
+    const imgurForm = new FormData();
+    imgurForm.append("image", blob, `fullframe_${index + 1}.jpg`);
+    const imgurRes = await fetch("https://api.imgur.com/3/image", {
+      method: "POST",
+      headers: { Authorization: `Client-ID ${clientId}` },
+      body: imgurForm,
+    });
+    const text = await imgurRes.text();
+    if (imgurRes.ok && text.trim().startsWith("{")) {
+      const json = JSON.parse(text);
+      if (json?.data?.link) return json.data.link;
+    }
+  } catch {
+    // Продължаваме към резервния сървър
+  }
+
+  // 2. Резервен директен хостинг (tmpfiles.org)
+  const tmpForm = new FormData();
+  tmpForm.append("file", blob, `fullframe_${Date.now()}_${index + 1}.jpg`);
+  const tmpRes = await fetch("https://tmpfiles.org/api/v1/upload", {
+    method: "POST",
+    body: tmpForm,
+  });
+  const tmpText = await tmpRes.text();
+  if (tmpRes.ok && tmpText.trim().startsWith("{")) {
+    const tmpJson = JSON.parse(tmpText);
+    const rawUrl: string | undefined = tmpJson?.data?.url;
+    if (rawUrl) {
+      return rawUrl.replace("tmpfiles.org/", "tmpfiles.org/dl/");
+    }
+  }
+
+  throw new Error("Неуспешно качване на снимката. Провери интернет връзката.");
+}
+
 export default function FullFrameApp() {
   const [webhookUrl, setWebhookUrl] = useState<string>(DEFAULT_WEBHOOK);
   const [imgurClientId, setImgurClientId] = useState<string>("");
@@ -116,7 +158,7 @@ export default function FullFrameApp() {
 
           ctx.drawImage(img, drawX, drawY, drawW, drawH);
 
-          const dataUrl = canvas.toDataURL("image/jpeg", 0.92);
+          const dataUrl = canvas.toDataURL("image/jpeg", 0.9);
           resolve({
             id: `${file.name}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
             name: file.name,
@@ -187,31 +229,41 @@ export default function FullFrameApp() {
     setStatusMsg(null);
 
     try {
-      const res = await fetch("/api/make-publish", {
+      const uploadedUrls: string[] = [];
+      for (let i = 0; i < slides.length; i++) {
+        const url = await uploadBlobDirect(slides[i].dataUrl, i, imgurClientId);
+        uploadedUrls.push(url);
+      }
+
+      const payload = {
+        source: "FullFrame",
+        post_type: postType,
+        format,
+        caption: caption || "",
+        image_count: uploadedUrls.length,
+        primary_image_url: uploadedUrls[0],
+        images: uploadedUrls.map((url, idx) => ({
+          index: idx + 1,
+          url,
+          width: slides[idx].width,
+          height: slides[idx].height,
+        })),
+        created_at: new Date().toISOString(),
+      };
+
+      const makeRes = await fetch(webhookUrl.trim(), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          webhookUrl: webhookUrl.trim(),
-          imgurClientId: imgurClientId.trim(),
-          postType,
-          format,
-          caption,
-          images: slides.map((s) => ({
-            dataUrl: s.dataUrl,
-            width: s.width,
-            height: s.height,
-          })),
-        }),
+        body: JSON.stringify(payload),
       });
 
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || "Грешка при изпращане към Make.");
+      if (!makeRes.ok) {
+        throw new Error(`Make.com върна код ${makeRes.status}`);
       }
 
       setStatusMsg({
         type: "success",
-        text: `Готово! Качени ${data.uploadedCount} кадър(а) в Imgur и изпратени към Make.com.`,
+        text: `Готово! Качени ${uploadedUrls.length} кадър(а) и изпратени успешно към Make.com.`,
       });
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : "Грешка при публикуване.";
@@ -460,7 +512,7 @@ export default function FullFrameApp() {
           ) : (
             <>
               <Send className="w-4 h-4" />
-              <span>Качи в Imgur и изпрати към Make</span>
+              <span>Качи и изпрати към Make</span>
             </>
           )}
         </button>
@@ -498,7 +550,7 @@ export default function FullFrameApp() {
                 type="text"
                 value={imgurClientId}
                 onChange={(e) => setImgurClientId(e.target.value)}
-                placeholder="Остави празно за вградения ключ"
+                placeholder="Остави празно за автоматичен хостинг"
                 className="w-full rounded-xl bg-zinc-950 border border-zinc-800 px-3 py-2 text-sm text-zinc-100 focus:outline-none focus:border-violet-500"
               />
             </div>
@@ -524,5 +576,4 @@ export default function FullFrameApp() {
       )}
     </div>
   );
-  }
-    
+}
