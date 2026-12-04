@@ -1,126 +1,124 @@
 import { NextRequest, NextResponse } from "next/server";
 
-export const runtime = "nodejs";
-
 interface IncomingImage {
   dataUrl: string;
   width: number;
   height: number;
 }
 
+async function uploadImagePublicly(dataUrl: string, index: number, imgurClientId?: string): Promise<string> {
+  const base64Data = dataUrl.replace(/^data:image\/\w+;base64,/, "");
+  const buffer = Buffer.from(base64Data, "base64");
+
+  // 1. Опит с Imgur (ако има подаден ключ или стандартен)
+  const clientId = imgurClientId?.trim() || "546c25a59c58ad7";
+  try {
+    const imgurRes = await fetch("https://api.imgur.com/3/image", {
+      method: "POST",
+      headers: {
+        Authorization: `Client-ID ${clientId}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        image: base64Data,
+        type: "base64",
+        title: `FullFrame_${Date.now()}_${index + 1}`,
+      }),
+    });
+
+    const rawText = await imgurRes.text();
+    if (imgurRes.ok && rawText.startsWith("{")) {
+      const parsed = JSON.parse(rawText);
+      if (parsed?.data?.link) {
+        return parsed.data.link;
+      }
+    }
+  } catch {
+    // Преминаваме към резервния сървър
+  }
+
+  // 2. Резервен безплатен публичен хостинг (Catbox.moe - без нужда от API ключ)
+  const formData = new FormData();
+  formData.append("reqtype", "fileupload");
+  const blob = new Blob([buffer], { type: "image/jpeg" });
+  formData.append("fileToUpload", blob, `fullframe_${Date.now()}_${index + 1}.jpg`);
+
+  const catboxRes = await fetch("https://catbox.moe/user/api.php", {
+    method: "POST",
+    body: formData,
+  });
+
+  const catboxUrl = (await catboxRes.text()).trim();
+  if (catboxRes.ok && catboxUrl.startsWith("https://")) {
+    return catboxUrl;
+  }
+
+  throw new Error(`Сървърът за снимки отказа качването (${catboxRes.status}).`);
+}
+
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
-    const {
-      webhookUrl,
-      imgurClientId,
-      postType = "post",
-      format = "4:5",
-      caption = "",
-      images = [],
-    } = body as {
-      webhookUrl?: string;
+    const { webhookUrl, imgurClientId, postType, format, caption, images } = body as {
+      webhookUrl: string;
       imgurClientId?: string;
-      postType?: "post" | "carousel" | "story";
-      format?: string;
-      caption?: string;
-      images?: IncomingImage[];
+      postType: string;
+      format: string;
+      caption: string;
+      images: IncomingImage[];
     };
 
     if (!webhookUrl || !webhookUrl.startsWith("http")) {
-      return NextResponse.json(
-        { error: "Липсва валиден Make.com Webhook URL." },
-        { status: 400 }
-      );
+      return NextResponse.json({ error: "Невалиден Make.com Webhook URL." }, { status: 400 });
     }
 
     if (!images || images.length === 0) {
-      return NextResponse.json(
-        { error: "Няма избрани изображения за публикуване." },
-        { status: 400 }
-      );
+      return NextResponse.json({ error: "Няма избрани снимки." }, { status: 400 });
     }
 
-    const clientId = (imgurClientId && imgurClientId.trim()) || "546c25a59c58ad7";
-
-    const uploadedImages: {
-      index: number;
-      url: string;
-      width: number;
-      height: number;
-    }[] = [];
-
+    const uploadedUrls: string[] = [];
     for (let i = 0; i < images.length; i++) {
-      const item = images[i];
-      const base64Data = item.dataUrl.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, "");
-
-      const formData = new FormData();
-      formData.append("image", base64Data);
-      formData.append("type", "base64");
-
-      const imgurRes = await fetch("https://api.imgur.com/3/image", {
-        method: "POST",
-        headers: {
-          Authorization: `Client-ID ${clientId}`,
-        },
-        body: formData,
-      });
-
-      const imgurJson = await imgurRes.json();
-
-      if (!imgurRes.ok || !imgurJson?.success || !imgurJson?.data?.link) {
-        return NextResponse.json(
-          {
-            error: `Грешка при качване на кадър #${i + 1} в Imgur: ${
-              imgurJson?.data?.error || imgurRes.statusText
-            }`,
-          },
-          { status: 502 }
-        );
-      }
-
-      uploadedImages.push({
-        index: i + 1,
-        url: imgurJson.data.link,
-        width: item.width,
-        height: item.height,
-      });
+      const url = await uploadImagePublicly(images[i].dataUrl, i, imgurClientId);
+      uploadedUrls.push(url);
     }
 
     const payload = {
       source: "FullFrame",
       post_type: postType,
       format,
-      caption,
-      media_count: uploadedImages.length,
-      primary_image_url: uploadedImages[0].url,
-      images: uploadedImages,
-      image_urls: uploadedImages.map((img) => img.url),
+      caption: caption || "",
+      image_count: uploadedUrls.length,
+      primary_image_url: uploadedUrls[0],
+      images: uploadedUrls.map((url, idx) => ({
+        index: idx + 1,
+        url,
+        width: images[idx].width,
+        height: images[idx].height,
+      })),
+      created_at: new Date().toISOString(),
     };
 
     const makeRes = await fetch(webhookUrl, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-      },
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
 
     if (!makeRes.ok) {
       const errText = await makeRes.text();
       return NextResponse.json(
-        { error: `Make.com върна грешка (${makeRes.status}): ${errText}` },
+        { error: `Make.com върна грешка (${makeRes.status}): ${errText.slice(0, 120)}` },
         { status: 502 }
       );
     }
 
     return NextResponse.json({
-      ok: true,
-      uploadedCount: uploadedImages.length,
-      primaryUrl: uploadedImages[0].url,
+      success: true,
+      uploadedCount: uploadedUrls.length,
+      urls: uploadedUrls,
     });
   } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : "Неочаквана сървърна грешка.";
+    const message = err instanceof Error ? err.message : "Неочаквана грешка на сървъра.";
     return NextResponse.json({ error: message }, { status: 500 });
   }
 }
